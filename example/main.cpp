@@ -21,16 +21,20 @@ int main() {
   auto json_file_monitor = std::make_shared<pqrs::osx::json_file_monitor>(dispatcher,
                                                                           parameters);
 
-  json_file_monitor->json_file_changed.connect([](auto&& changed_file_path, auto&& json) {
-    if (json) {
-      std::cout << "json: " << *json << std::endl;
-    } else {
-      std::cout << "json: null" << std::endl;
-    }
-  });
-
-  json_file_monitor->json_error_occurred.connect([](auto&& file_path, auto&& message) {
-    std::cerr << "json_error_occurred: " << file_path << " " << message << std::endl;
+  auto connection = json_file_monitor->connect({
+      .json_file_changed = [](const auto&, const auto& json) {
+        if (json) {
+          std::cout << "json: " << *json << std::endl;
+        } else {
+          std::cout << "json: null" << std::endl;
+        }
+      },
+      .error_occurred = [](const auto& message) {
+        std::cerr << "error_occurred: " << message << std::endl;
+      },
+      .json_error_occurred = [](const auto& file_path, const auto& message) {
+        std::cerr << "json_error_occurred: " << file_path << " " << message << std::endl;
+      },
   });
 
   json_file_monitor->async_start();

@@ -45,33 +45,34 @@ int main() {
 
       expect(json_file_monitor->attached());
 
-      json_file_monitor->json_file_changed.connect([&](auto&& changed_file_path, auto&& json) {
-        expect(dispatcher->dispatcher_thread());
-        expect(changed_file_path == file_path_string);
+      auto connection = json_file_monitor->connect({
+          .json_file_changed = [&](const auto& changed_file_path, const auto& json) {
+            expect(dispatcher->dispatcher_thread());
+            expect(changed_file_path == file_path_string);
 
-        std::lock_guard lock(mutex);
-        last_json = json;
-        ++json_file_changed_count;
-        condition.notify_all();
+            std::lock_guard lock(mutex);
+            last_json = json;
+            ++json_file_changed_count;
+            condition.notify_all();
+          },
+          .error_occurred = [&](const auto& message) {
+            expect(dispatcher->dispatcher_thread());
+
+            std::lock_guard lock(mutex);
+            last_error_message = message;
+            condition.notify_all();
+          },
+          .json_error_occurred = [&](const auto& file_path, const auto& message) {
+            expect(dispatcher->dispatcher_thread());
+
+            std::lock_guard lock(mutex);
+            last_json_error_file_path = file_path;
+            last_json_error_message = message;
+            ++json_error_occurred_count;
+            condition.notify_all();
+          },
       });
-
-      json_file_monitor->json_error_occurred.connect([&](auto&& file_path, auto&& message) {
-        expect(dispatcher->dispatcher_thread());
-
-        std::lock_guard lock(mutex);
-        last_json_error_file_path = file_path;
-        last_json_error_message = message;
-        ++json_error_occurred_count;
-        condition.notify_all();
-      });
-
-      json_file_monitor->error_occurred.connect([&](auto&& message) {
-        expect(dispatcher->dispatcher_thread());
-
-        std::lock_guard lock(mutex);
-        last_error_message = message;
-        condition.notify_all();
-      });
+      expect(connection.connected());
 
       json_file_monitor->async_start();
 
@@ -97,10 +98,13 @@ int main() {
 
       // Use an external process to avoid kFSEventStreamEventFlagOwnEvent.
       expect(std::system("echo '{}' > tmp/example.json") == 0);
-      wait_for([&] {
+      expect(wait_for([&] {
         return json_file_changed_count >= 2;
-      });
-      const auto json_file_changed_count_before_json_error = json_file_changed_count;
+      }));
+      const auto json_file_changed_count_before_json_error = [&] {
+        std::lock_guard lock(mutex);
+        return json_file_changed_count;
+      }();
 
       // Use an external process to avoid kFSEventStreamEventFlagOwnEvent.
       expect(std::system("echo '[1' > tmp/example.json") == 0);
@@ -121,6 +125,9 @@ int main() {
       expect(wait_for([&] {
         return last_json == nullptr;
       }));
+
+      json_file_monitor.reset();
+      expect(!connection.connected());
     }
 
     dispatcher->terminate();
