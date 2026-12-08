@@ -32,6 +32,8 @@ public:
   };
 
   // Omitted handlers are ignored. Handlers run on the dispatcher thread.
+  // Callbacks must not let exceptions escape. A thrown exception propagates
+  // to the dispatcher and terminates the process with its default settings.
   // Lvalues are copied. Rvalues are cleared when their handlers are taken.
   // Keep the connection while notifications are needed and reset or destroy
   // it outside its callbacks. Destroy the monitor outside its callbacks too.
