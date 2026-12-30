@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::osx::file_monitor v4.1.0
+// pqrs::osx::file_monitor v5.0.0
 
 // (C) Copyright Takayama Fumihiko 2018.
 // Distributed under the Boost Software License, Version 1.0.
@@ -10,7 +10,7 @@
 
 // Limitation:
 //
-// pqrs::osx::file_monitor signals `file_changed` slot just after the file is closed.
+// pqrs::osx::file_monitor invokes the `file_changed` handler just after the file is closed.
 // Thus, we cannot use file_monitor to observe /var/log/xxx.log since
 // these files are not closed while the owner process is running.
 
@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <functional>
@@ -30,10 +31,7 @@
 #include <pqrs/cf/string.hpp>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/filesystem.hpp>
-#include <pqrs/gsl.hpp>
 #include <pqrs/osx/file_monitor/impl/watched_path.hpp>
-#include <pqrs/signal_slot/scoped_connection.hpp>
-#include <pqrs/signal_slot/signal.hpp>
 #include <string>
 #include <sys/stat.h>
 #include <system_error>
@@ -42,7 +40,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace pqrs::osx {
@@ -79,47 +76,63 @@ public:
   using file_body_ptr = std::shared_ptr<const std::vector<uint8_t>>;
 
   struct handlers final {
-    std::function<void(const std::string& watched_file, availability value)> watched_file_availability_changed{};
-    std::function<void(const std::string& changed_file_path, file_body_ptr changed_file_body)> file_changed{};
-    std::function<void(const std::string& message)> error_occurred{};
+    std::function<void(const std::string& watched_file, availability value)> watched_file_availability_changed;
+    std::function<void(const std::string& changed_file_path, file_body_ptr changed_file_body)> file_changed;
+    std::function<void(const std::string& message)> error_occurred;
   };
 
-  // Omitted handlers are ignored. Handlers run on the dispatcher thread.
-  // Lvalues are copied. Rvalues are cleared when their handlers are taken.
-  // Keep the connection while notifications are needed and reset or destroy
-  // it outside its callbacks.
-  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) {
-    return connect(handlers(callbacks));
-  }
+  enum class make_error {
+    dispatcher_unavailable,
+    native_queue_unavailable,
+  };
 
-  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) {
-    if (!callbacks.watched_file_availability_changed &&
-        !callbacks.file_changed &&
-        !callbacks.error_occurred) {
-      return {};
+  [[nodiscard]] static const char* make_error_message(make_error error) noexcept {
+    switch (error) {
+      case make_error::dispatcher_unavailable:
+        return "dispatcher is unavailable";
+      case make_error::native_queue_unavailable:
+        return "failed to create the native dispatch queue";
     }
-
-    handlers stored;
-    stored.watched_file_availability_changed.swap(callbacks.watched_file_availability_changed);
-    stored.file_changed.swap(callbacks.file_changed);
-    stored.error_occurred.swap(callbacks.error_occurred);
-    return notifications_.connect([callbacks = std::move(stored)](const notification& event) {
-      std::visit(
-          [&](const auto& payload) {
-            payload.deliver(callbacks);
-          },
-          event);
-    });
+    return "unknown make error";
   }
 
-  // Methods
+  struct make_parameters final {
+    // Keep this dispatcher alive until monitor destruction finishes.
+    std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher;
+    file_monitor::parameters parameters{};
+    file_monitor::handlers handlers{};
+  };
 
-  file_monitor(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-               const parameters& parameters) : dispatcher_client(weak_dispatcher),
-                                               parameters_(parameters) {
-    queue_ = dispatch_queue_create("org.pqrs.osx.file_monitor", DISPATCH_QUEUE_SERIAL);
-    dispatcher_client_constructor_exception_guard_.initialize();
+  // Retain one handler group and automatically start monitoring. Handlers run
+  // on the dispatcher and may run before make returns. Create and assign on
+  // the dispatcher if a handler references the owning variable. Omitted
+  // handlers are ignored. Handlers must not throw or destroy this monitor
+  // directly; enqueue destruction after they return.
+  // Return dispatcher and native queue creation failures here. FSEvents and
+  // file-access errors are reported asynchronously through error_occurred.
+  // Allocation failures may throw. Initial notifications remain asynchronous.
+  [[nodiscard]] static std::expected<std::unique_ptr<file_monitor>, make_error> make(make_parameters parameters) {
+    auto dispatcher = parameters.dispatcher.lock();
+    if (!dispatcher) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    auto result = std::unique_ptr<file_monitor>(new file_monitor(dispatcher, std::move(parameters.parameters), std::move(parameters.handlers)));
+    if (!result->attached()) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    result->queue_ = dispatch_queue_create("org.pqrs.osx.file_monitor", DISPATCH_QUEUE_SERIAL);
+    if (!result->queue_) {
+      return std::unexpected(make_error::native_queue_unavailable);
+    }
+    if (!result->enqueue_to_dispatcher([state = result.get()] {
+          state->update_stream();
+        })) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    return result;
   }
+
+  file_monitor(const file_monitor&) = delete;
 
   ~file_monitor() override {
     // Detach first to finish any running dispatcher work and reject new work
@@ -129,22 +142,15 @@ public:
     // FSEvents callbacks use this same serial queue and carry `this` as their
     // context. Invalidate the streams here so callbacks already running finish
     // before the streams are unscheduled and the monitor is destroyed.
-    dispatch_sync(queue_, ^{
-      vnode_watches_.clear();
-      for (const auto& [root, stream] : streams_) {
-        release_stream(stream, true);
-      }
-    });
-
-    dispatch_release(queue_);
-  }
-
-  void async_start() {
-    enqueue_to_dispatcher([this] {
-      if (!ready()) {
-        update_stream();
-      }
-    });
+    if (queue_) {
+      dispatch_sync(queue_, ^{
+        vnode_watches_.clear();
+        for (const auto& [root, stream] : streams_) {
+          release_stream(stream, true);
+        }
+      });
+      dispatch_release(queue_);
+    }
   }
 
   // Returns whether monitoring is active. Initial file notifications are
@@ -163,41 +169,21 @@ public:
   }
 
 private:
-  struct file_availability_notification {
-    const std::string& path;
-    availability value;
+  file_monitor(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
+               parameters parameters,
+               handlers callbacks)
+      : dispatcher_client(weak_dispatcher),
+        callbacks_(std::move(callbacks)),
+        parameters_(std::move(parameters)) {
+    dispatcher_client_constructor_exception_guard_.initialize();
+  }
 
-    void deliver(const handlers& callbacks) const {
-      if (callbacks.watched_file_availability_changed) {
-        callbacks.watched_file_availability_changed(path, value);
-      }
-    }
-  };
+  template <auto Member, typename... Args>
+  void notify(const Args&... args) {
+    if (const auto& callback = callbacks_.*Member) { callback(args...); }
+  }
 
-  struct file_change_notification {
-    const std::string& path;
-    const file_body_ptr& body;
-
-    void deliver(const handlers& callbacks) const {
-      if (callbacks.file_changed) {
-        callbacks.file_changed(path, body);
-      }
-    }
-  };
-
-  struct error_notification {
-    const std::string& message;
-
-    void deliver(const handlers& callbacks) const {
-      if (callbacks.error_occurred) {
-        callbacks.error_occurred(message);
-      }
-    }
-  };
-
-  // Notifications borrow their values for synchronous delivery on the dispatcher.
-  using notification = std::variant<file_availability_notification, file_change_notification, error_notification>;
-  signal_slot::signal<void(const notification&)> notifications_;
+  const handlers callbacks_;
 
   using watched_path = file_monitor_impl::watched_path;
   using stream_directories = std::unordered_set<std::string>;
@@ -313,13 +299,14 @@ private:
       return;
     }
 
-    pqrs::not_null_shared_ptr_t<std::vector<fs_event>> fs_events(std::make_shared<std::vector<fs_event>>());
+    std::vector<fs_event> fs_events;
+    fs_events.reserve(num_events);
 
     auto paths = static_cast<const char**>(event_paths);
     for (size_t i = 0; i < num_events; ++i) {
       if (paths[i]) {
-        fs_events->push_back({paths[i],
-                              event_flags[i]});
+        fs_events.push_back({paths[i],
+                             event_flags[i]});
       }
     }
 
@@ -328,12 +315,12 @@ private:
     auto source = const_cast<FSEventStreamRef>(stream);
     FSEventStreamRetain(source);
     std::shared_ptr<std::remove_pointer_t<FSEventStreamRef>> retained_stream(source, FSEventStreamRelease);
-    self->enqueue_to_dispatcher([self, fs_events, retained_stream] {
+    self->enqueue_to_dispatcher([self, fs_events = std::move(fs_events), retained_stream = std::move(retained_stream)] {
       const auto stream = std::ranges::find_if(self->streams_, [&](const auto& entry) {
         return entry.second == retained_stream.get();
       });
       if (stream != self->streams_.end()) {
-        self->update_stream(*fs_events, std::nullopt, stream->first);
+        self->update_stream(fs_events, std::nullopt, stream->first);
       }
     });
   }
@@ -485,20 +472,20 @@ private:
   void emit_file_changed(const std::string& file_path,
                          file_body_ptr changed_file_body) {
     enqueue_to_dispatcher([this, file_path, changed_file_body] {
-      notifications_(file_change_notification{file_path, changed_file_body});
+      notify<&handlers::file_changed>(file_path, changed_file_body);
     });
   }
 
   void emit_watched_file_availability_changed(const std::string& file_path,
                                               availability availability) {
     enqueue_to_dispatcher([this, file_path, availability] {
-      notifications_(file_availability_notification{file_path, availability});
+      notify<&handlers::watched_file_availability_changed>(file_path, availability);
     });
   }
 
   void emit_error(std::string message) {
     enqueue_to_dispatcher([this, message = std::move(message)] {
-      notifications_(error_notification{message});
+      notify<&handlers::error_occurred>(message);
     });
   }
 

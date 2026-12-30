@@ -7,16 +7,15 @@
 // (See https://www.boost.org/LICENSE_1_0.txt)
 
 #include <exception>
+#include <expected>
 #include <functional>
 #include <iterator>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <pqrs/dispatcher.hpp>
 #include <pqrs/osx/file_monitor.hpp>
-#include <pqrs/signal_slot/scoped_connection.hpp>
-#include <pqrs/signal_slot/signal.hpp>
 #include <string>
 #include <utility>
-#include <variant>
 
 namespace pqrs::osx {
 class json_file_monitor final : public dispatcher::dispatcher_client {
@@ -26,105 +25,80 @@ private:
 
 public:
   struct handlers final {
-    std::function<void(const std::string& changed_file_path, std::shared_ptr<nlohmann::json> json)> json_file_changed{};
-    std::function<void(const std::string& message)> error_occurred{};
-    std::function<void(const std::string& file_path, const std::string& message)> json_error_occurred{};
+    std::function<void(const std::string& changed_file_path, std::shared_ptr<nlohmann::json> json)> json_file_changed;
+    std::function<void(const std::string& message)> error_occurred;
+    std::function<void(const std::string& file_path, const std::string& message)> json_error_occurred;
   };
 
-  // Omitted handlers are ignored. Handlers run on the dispatcher thread.
-  // Callbacks must not let exceptions escape. A thrown exception propagates
-  // to the dispatcher and terminates the process with its default settings.
-  // Lvalues are copied. Rvalues are cleared when their handlers are taken.
-  // Keep the connection while notifications are needed and reset or destroy
-  // it outside its callbacks. Destroy the monitor outside its callbacks too.
-  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) {
-    return connect(handlers(callbacks));
+  using make_error = file_monitor::make_error;
+
+  [[nodiscard]] static const char* make_error_message(make_error error) noexcept {
+    return file_monitor::make_error_message(error);
   }
 
-  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) {
-    if (!callbacks.json_file_changed &&
-        !callbacks.error_occurred &&
-        !callbacks.json_error_occurred) {
-      return {};
+  struct make_parameters final {
+    // Keep this dispatcher alive until monitor destruction finishes.
+    std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher;
+    file_monitor::parameters parameters{};
+    json_file_monitor::handlers handlers{};
+  };
+
+  // Install one handler group and automatically start monitoring. Handlers
+  // run on the dispatcher and may run before make returns. Create and assign
+  // on the dispatcher if a handler references the owning variable. Omitted
+  // handlers are ignored. Handlers must not throw or destroy this monitor
+  // directly; enqueue destruction after they return.
+  // Return the underlying file monitor's setup failures here. Later monitoring
+  // and JSON parsing errors remain asynchronous notifications. Unavailable
+  // files are reported as a null JSON pointer. Allocation failures may throw.
+  [[nodiscard]] static std::expected<std::unique_ptr<json_file_monitor>, make_error> make(make_parameters parameters) {
+    auto dispatcher = parameters.dispatcher.lock();
+    if (!dispatcher) {
+      return std::unexpected(make_error::dispatcher_unavailable);
     }
-
-    handlers stored;
-    stored.json_file_changed.swap(callbacks.json_file_changed);
-    stored.error_occurred.swap(callbacks.error_occurred);
-    stored.json_error_occurred.swap(callbacks.json_error_occurred);
-    return notifications_.connect([callbacks = std::move(stored)](const notification& event) {
-      std::visit(
-          [&](const auto& payload) {
-            payload.deliver(callbacks);
-          },
-          event);
+    auto result = std::unique_ptr<json_file_monitor>(new json_file_monitor(dispatcher, std::move(parameters.handlers)));
+    if (!result->attached()) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    auto child = file_monitor::make({
+        .dispatcher = dispatcher,
+        .parameters = std::move(parameters.parameters),
+        .handlers = {
+            .file_changed = [state = result.get()](const std::string& file_path, file_monitor::file_body_ptr body) {
+              state->handle_file_changed(file_path, body);
+            },
+            .error_occurred = [state = result.get()](const std::string& message) {
+              state->notify<&handlers::error_occurred>(message);
+            },
+        },
     });
+    if (!child) {
+      return std::unexpected(child.error());
+    }
+    result->file_monitor_ = std::move(*child);
+    return result;
   }
 
-  json_file_monitor(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
-                    const file_monitor::parameters& parameters)
-      : dispatcher_client(weak_dispatcher) {
-    dispatcher_client_constructor_exception_guard_.initialize(
-        [&] {
-          file_monitor_ = std::make_unique<file_monitor>(weak_dispatcher,
-                                                         parameters);
+  json_file_monitor(const json_file_monitor&) = delete;
 
-          file_monitor_connection_ = file_monitor_->connect({
-              .file_changed = [this](const std::string& file_path, file_monitor::file_body_ptr body) {
-                handle_file_changed(file_path, body);
-              },
-              .error_occurred = [this](const std::string& message) {
-                notifications_(error_notification{message});
-              },
-          });
-        });
-  }
-
+  // Discard queued work and wait for child callbacks and native cleanup.
+  // Destroy the monitor before terminating its dispatcher.
   ~json_file_monitor() override {
     detach_from_dispatcher();
-
-    // Disconnect and wait for callbacks from the underlying monitor before
-    // destroying it or the signal they forward to.
-    file_monitor_connection_.reset();
+    // Finish child callbacks before releasing their forwarding target.
     file_monitor_.reset();
   }
 
-  void async_start() {
-    file_monitor_->async_start();
+private:
+  json_file_monitor(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher, handlers callbacks)
+      : dispatcher_client(weak_dispatcher), callbacks_(std::move(callbacks)) {
+    dispatcher_client_constructor_exception_guard_.initialize();
   }
 
-private:
-  struct json_change_notification {
-    const std::string& path;
-    const std::shared_ptr<nlohmann::json>& json;
-
-    void deliver(const handlers& callbacks) const {
-      if (callbacks.json_file_changed) {
-        callbacks.json_file_changed(path, json);
-      }
-    }
-  };
-
-  struct error_notification {
-    const std::string& message;
-
-    void deliver(const handlers& callbacks) const {
-      if (callbacks.error_occurred) {
-        callbacks.error_occurred(message);
-      }
-    }
-  };
-
-  struct json_error_notification {
-    const std::string& path;
-    const std::string& message;
-
-    void deliver(const handlers& callbacks) const {
-      if (callbacks.json_error_occurred) {
-        callbacks.json_error_occurred(path, message);
-      }
-    }
-  };
+  template <auto Member, typename... Args>
+  void notify(const Args&... args) {
+    if (const auto& callback = callbacks_.*Member) { callback(args...); }
+  }
 
   void handle_file_changed(const std::string& file_path, const file_monitor::file_body_ptr& body) {
     std::shared_ptr<nlohmann::json> json;
@@ -133,19 +107,16 @@ private:
         json = std::make_shared<nlohmann::json>(nlohmann::json::parse(std::begin(*body), std::end(*body)));
       } catch (const std::exception& e) {
         const std::string message(e.what());
-        notifications_(json_error_notification{file_path, message});
+        notify<&handlers::json_error_occurred>(file_path, message);
         return;
       }
     }
 
-    notifications_(json_change_notification{file_path, json});
+    notify<&handlers::json_file_changed>(file_path, json);
   }
 
-  // Notifications borrow their values for synchronous delivery on the dispatcher.
-  using notification = std::variant<json_change_notification, error_notification, json_error_notification>;
-  signal_slot::signal<void(const notification&)> notifications_;
+  const handlers callbacks_;
 
   std::unique_ptr<file_monitor> file_monitor_;
-  signal_slot::scoped_connection file_monitor_connection_;
 };
 } // namespace pqrs::osx
