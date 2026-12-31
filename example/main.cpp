@@ -28,13 +28,15 @@ int main() {
       .dispatcher = dispatcher,
       .parameters = {.files = {"tmp/example.json"}},
       .handlers = {
-          .json_file_changed = [&](const auto&, const auto& json) {
+          .json_file_changed = [&](const auto&,
+                                   const auto& json) {
             if (json) {
               std::cout << "json: " << *json << std::endl;
               {
                 std::lock_guard lock(mutex);
                 initial_received = initial_received || (json->is_object() && json->empty());
-                change_received = change_received || *json == nlohmann::json{{"hello", "world"}};
+                change_received = change_received || *json == nlohmann::json{{"hello",
+                                                                              "world"}};
               }
               condition.notify_all();
             } else {
@@ -49,7 +51,8 @@ int main() {
             }
             condition.notify_all();
           },
-          .json_error_occurred = [&](const auto& file_path, const auto& message) {
+          .json_error_occurred = [&](const auto& file_path,
+                                     const auto& message) {
             std::cerr << "json_error_occurred: " << file_path << " " << message << std::endl;
             {
               std::lock_guard lock(mutex);
@@ -66,11 +69,13 @@ int main() {
   }
   auto monitor = std::move(*result);
 
-  const auto wait_for_notification = [&](const bool& received, const char* description) {
+  const auto wait_for_notification = [&](const bool& received,
+                                         const char* description) {
     std::unique_lock lock(mutex);
-    if (!condition.wait_for(lock, std::chrono::seconds(5), [&] {
-          return received || monitoring_failed;
-        })) {
+    if (!condition.wait_for(lock,
+                            std::chrono::seconds(5), [&] {
+                              return received || monitoring_failed;
+                            })) {
       std::cerr << "Timed out waiting for " << description << std::endl;
       return false;
     }
@@ -79,11 +84,14 @@ int main() {
 
   // Write in a child process so FSEvents does not mark the writes as OwnEvent.
   // Await each notification before replacing its contents with the next case.
-  const bool completed = wait_for_notification(initial_received, "the initial JSON") &&
+  const bool completed = wait_for_notification(initial_received,
+                                               "the initial JSON") &&
                          std::system("echo '{\"hello\":\"world\"}' > tmp/example.json") == 0 &&
-                         wait_for_notification(change_received, "the changed JSON") &&
+                         wait_for_notification(change_received,
+                                               "the changed JSON") &&
                          std::system("echo '{\"hello\":\"world\"' > tmp/example.json") == 0 &&
-                         wait_for_notification(parse_error_received, "the JSON parsing error");
+                         wait_for_notification(parse_error_received,
+                                               "the JSON parsing error");
 
   monitor.reset();
   dispatcher->terminate();

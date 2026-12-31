@@ -25,9 +25,13 @@ private:
 
 public:
   struct handlers final {
-    std::function<void(const std::string& changed_file_path, std::shared_ptr<nlohmann::json> json)> json_file_changed;
+    std::function<void(const std::string& changed_file_path,
+                       std::shared_ptr<nlohmann::json> json)>
+        json_file_changed;
     std::function<void(const std::string& message)> error_occurred;
-    std::function<void(const std::string& file_path, const std::string& message)> json_error_occurred;
+    std::function<void(const std::string& file_path,
+                       const std::string& message)>
+        json_error_occurred;
   };
 
   using make_error = file_monitor::make_error;
@@ -56,7 +60,8 @@ public:
     if (!dispatcher) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
-    auto result = std::unique_ptr<json_file_monitor>(new json_file_monitor(dispatcher, std::move(parameters.handlers)));
+    auto result = std::unique_ptr<json_file_monitor>(new json_file_monitor(dispatcher,
+                                                                           std::move(parameters.handlers)));
     if (!result->attached()) {
       return std::unexpected(make_error::dispatcher_unavailable);
     }
@@ -64,8 +69,10 @@ public:
         .dispatcher = dispatcher,
         .parameters = std::move(parameters.parameters),
         .handlers = {
-            .file_changed = [state = result.get()](const std::string& file_path, file_monitor::file_body_ptr body) {
-              state->handle_file_changed(file_path, body);
+            .file_changed = [state = result.get()](const std::string& file_path,
+                                                   file_monitor::file_body_ptr body) {
+              state->handle_file_changed(file_path,
+                                         body);
             },
             .error_occurred = [state = result.get()](const std::string& message) {
               state->notify<&handlers::error_occurred>(message);
@@ -91,7 +98,8 @@ public:
 
 private:
   json_file_monitor(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher, handlers callbacks)
-      : dispatcher_client(weak_dispatcher), callbacks_(std::move(callbacks)) {
+      : dispatcher_client(weak_dispatcher),
+        callbacks_(std::move(callbacks)) {
     dispatcher_client_constructor_exception_guard_.initialize();
   }
 
@@ -104,15 +112,18 @@ private:
     std::shared_ptr<nlohmann::json> json;
     if (body) {
       try {
-        json = std::make_shared<nlohmann::json>(nlohmann::json::parse(std::begin(*body), std::end(*body)));
+        json = std::make_shared<nlohmann::json>(nlohmann::json::parse(std::begin(*body),
+                                                                      std::end(*body)));
       } catch (const std::exception& e) {
         const std::string message(e.what());
-        notify<&handlers::json_error_occurred>(file_path, message);
+        notify<&handlers::json_error_occurred>(file_path,
+                                               message);
         return;
       }
     }
 
-    notify<&handlers::json_file_changed>(file_path, json);
+    notify<&handlers::json_file_changed>(file_path,
+                                         json);
   }
 
   const handlers callbacks_;

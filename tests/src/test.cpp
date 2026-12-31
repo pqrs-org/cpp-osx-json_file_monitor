@@ -7,7 +7,8 @@ dispatch_queue_t create_monitor_queue(const char* label, dispatch_queue_attr_t a
   if (fail_next_native_queue.exchange(false)) {
     return nullptr;
   }
-  return dispatch_queue_create(label, attributes);
+  return dispatch_queue_create(label,
+                               attributes);
 }
 } // namespace
 
@@ -89,7 +90,8 @@ int main() {
           .dispatcher = dispatcher,
           .parameters = parameters,
           .handlers = {
-              .json_file_changed = [&](const auto& changed_file_path, const auto& json) {
+              .json_file_changed = [&](const auto& changed_file_path,
+                                       const auto& json) {
                 expect(dispatcher->dispatcher_thread());
                 expect(changed_file_path == file_path_string);
 
@@ -105,7 +107,8 @@ int main() {
                 last_error_message = message;
                 condition.notify_all();
               },
-              .json_error_occurred = [&](const auto& file_path, const auto& message) {
+              .json_error_occurred = [&](const auto& file_path,
+                                         const auto& message) {
                 expect(dispatcher->dispatcher_thread());
 
                 std::lock_guard lock(mutex);
@@ -134,7 +137,9 @@ int main() {
         std::lock_guard lock(mutex);
         expect(last_error_message.empty());
         if (last_json) {
-          expect(*last_json == nlohmann::json::array({1, 2, 3}));
+          expect(*last_json == nlohmann::json::array({1,
+                                                      2,
+                                                      3}));
           expect(json_file_changed_count == 1);
           expect(last_json_error_file_path.empty());
           expect(last_json_error_message.empty());
@@ -195,7 +200,8 @@ int main() {
         .dispatcher = dispatcher,
         .parameters = {.files = {"tmp/retry.json"}},
         .handlers = {
-            .json_file_changed = [capture](const auto&, const auto&) {
+            .json_file_changed = [capture](const auto&,
+                                           const auto&) {
               expect(false);
             },
             .error_occurred = [&](const auto&) {
@@ -214,7 +220,8 @@ int main() {
         .dispatcher = dispatcher,
         .parameters = {.files = {"tmp/retry.json"}},
         .handlers = {
-            .json_file_changed = [&](const auto&, const auto& json) {
+            .json_file_changed = [&](const auto&,
+                                     const auto& json) {
               expect(json && *json == nlohmann::json::array({42}));
               loaded.set_value();
             },
@@ -241,7 +248,8 @@ int main() {
           .dispatcher = dispatcher,
           .parameters = {.files = {"tmp/not_started.json"}},
           .handlers = {
-              .json_file_changed = [capture](const auto&, const auto&) {
+              .json_file_changed = [capture](const auto&,
+                                             const auto&) {
                 expect(false);
               },
           },
@@ -270,7 +278,8 @@ int main() {
         .dispatcher = dispatcher,
         .parameters = {.files = {"tmp/destructor_wait.json"}},
         .handlers = {
-            .json_file_changed = [&, capture](const auto&, const auto&) {
+            .json_file_changed = [&, capture](const auto&,
+                                              const auto&) {
               entered.set_value();
               released.wait();
             },
@@ -313,7 +322,8 @@ int main() {
         auto result = monitor::make({
             .dispatcher = dispatcher,
             .parameters = {.files = {"tmp/pending_startup.json"}},
-            .handlers = {.json_file_changed = [](const auto&, const auto&) {
+            .handlers = {.json_file_changed = [](const auto&,
+                                                 const auto&) {
               expect(false);
             }},
         });
@@ -332,13 +342,15 @@ int main() {
     auto source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(source);
     dispatcher->terminate();
-    for (bool expired : {false, true}) {
+    for (bool expired : {false,
+                         true}) {
       if (expired) { dispatcher.reset(); }
       auto capture = std::make_shared<int>(42);
       std::weak_ptr<int> weak = capture;
       auto result = monitor::make({
           .dispatcher = dispatcher,
-          .handlers = {.json_file_changed = [capture](const auto&, const auto&) {
+          .handlers = {.json_file_changed = [capture](const auto&,
+                                                      const auto&) {
             expect(false);
           }},
       });
@@ -356,16 +368,20 @@ int main() {
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(source);
     std::filesystem::create_directories("tmp");
     std::ofstream("tmp/size_limit.json") << "[1,2,3]";
-    for (size_t limit : {3, 7}) {
+    for (size_t limit : {3,
+                         7}) {
       std::promise<std::shared_ptr<nlohmann::json>> delivered;
       auto result = monitor::make({
           .dispatcher = dispatcher,
-          .parameters = {.files = {"tmp/size_limit.json"}, .max_file_size = limit},
+          .parameters = {.files = {"tmp/size_limit.json"},
+                         .max_file_size = limit},
           .handlers = {
-              .json_file_changed = [&](const auto&, const auto& json) {
+              .json_file_changed = [&](const auto&,
+                                       const auto& json) {
                 delivered.set_value(json);
               },
-              .json_error_occurred = [](const auto&, const auto&) {
+              .json_error_occurred = [](const auto&,
+                                        const auto&) {
                 expect(false);
               },
           },
@@ -378,7 +394,9 @@ int main() {
       if (limit == 3) {
         expect(!json);
       } else {
-        expect(json && *json == nlohmann::json::array({1, 2, 3}));
+        expect(json && *json == nlohmann::json::array({1,
+                                                       2,
+                                                       3}));
       }
     }
     dispatcher->terminate();
@@ -397,7 +415,8 @@ int main() {
       auto result = monitor::make({
           .dispatcher = dispatcher,
           .parameters = {.files = {"tmp/deferred_destruction.json"}},
-          .handlers = {.json_file_changed = [&](const auto&, const auto&) {
+          .handlers = {.json_file_changed = [&](const auto&,
+                                                const auto&) {
             expect(instance->enqueue_to_dispatcher([&] {
               instance.reset();
               destroyed.set_value();
