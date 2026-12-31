@@ -105,7 +105,9 @@ private:
 
   template <auto Member, typename... Args>
   void notify(const Args&... args) {
-    if (const auto& callback = callbacks_.*Member) { callback(args...); }
+    if (const auto& callback = callbacks_.*Member) {
+      callback(args...);
+    }
   }
 
   void handle_file_changed(const std::string& file_path, const file_monitor::file_body_ptr& body) {

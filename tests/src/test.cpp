@@ -344,7 +344,9 @@ int main() {
     dispatcher->terminate();
     for (bool expired : {false,
                          true}) {
-      if (expired) { dispatcher.reset(); }
+      if (expired) {
+        dispatcher.reset();
+      }
       auto capture = std::make_shared<int>(42);
       std::weak_ptr<int> weak = capture;
       auto result = monitor::make({
